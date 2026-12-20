@@ -8480,12 +8480,16 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
         let (workspace, cx) = launch(cx);
         // Bring the profile forward without connecting. The fixtures below are
         // the grid and plan left by completion, before the normal disk save.
-        workspace.update(cx, |workspace, _| {
+        workspace.update(cx, |workspace, cx| {
             workspace.active = workspace
                 .profiles
                 .iter()
                 .position(|profile| profile.id == "mongo");
+            cx.notify();
         });
+        // Let the headless window mount the selected profile before changing
+        // what its results pane holds.
+        settle(cx);
         let id = query_tab(&workspace, cx, |tab, _, _| tab.id);
         let key = store::query_grid_key(id);
         let columns = vec!["answer".into()];
@@ -8603,7 +8607,7 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
 
         // Identical text can be a typed long or a literal subdocument.
         for ambiguous in [true, false] {
-            workspace.update(cx, |workspace, cx| {
+            workspace.update_in(cx, |workspace, window, cx| {
                 let target = workspace.target();
                 let tab = workspace
                     .profile_mut()
@@ -8627,10 +8631,17 @@ fn mongo_json_results_restore_only_fetched_data(cx: &mut TestAppContext) {
                 tab.query = restored_state(&grid.stored());
                 tab.results
                     .update(cx, |table, _| *table.delegate_mut() = grid);
+                // The fixture bypasses the result-arrival path which
+                // normally invalidates the editor and results view.
+                window.refresh();
                 cx.notify();
             });
             settle(cx);
             click_selector(cx, "json-results");
+            assert!(
+                cx.debug_bounds("json-result-pane").is_some(),
+                "the restored query opens JSON (ambiguous={ambiguous})"
+            );
             assert_eq!(cx.debug_bounds("json-copy-warning").is_some(), ambiguous);
             click_selector(cx, "table-results");
         }
@@ -25907,6 +25918,36 @@ fn exported_file(path: &std::path::Path, cx: &mut VisualTestContext) -> Vec<u8> 
 }
 
 #[gpui::test]
+fn a_diagram_spanning_databases_keeps_its_schema_names_on_export(cx: &mut TestAppContext) {
+    use crate::diagram::{index::Scene, layout, tests::three_schemas};
+    use crate::diagram_view::{Load, Ready};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch_on_sqlite_holding(cx, DIAGRAM_SCHEMA);
+        let view = show_diagram(&workspace, cx);
+        // A current database need not contain the schemas in the catalog.
+        workspace.update(cx, |workspace, _| {
+            workspace.profile_mut().unwrap().databases.current = Some("unrelated".into());
+        });
+        view.update(cx, |view, cx| {
+            let graph = three_schemas();
+            let scene = Scene::new(layout::schema(&graph, false));
+            view.set_load(Load::Ready(Box::new(Ready::new(graph, scene))), cx);
+        });
+        settle(cx);
+        super::exports::SUGGESTED_NAMES.with_borrow_mut(Vec::clear);
+        pick_diagram_export(2, cx);
+        cx.simulate_new_path_selection(|_| None);
+        settle(cx);
+        assert_eq!(
+            super::exports::SUGGESTED_NAMES.with_borrow(Clone::clone),
+            ["a-b-c.svg"]
+        );
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
 fn the_diagram_export_menu_writes_the_drawing_to_the_file_picked(cx: &mut TestAppContext) {
     store::tests::with_home(|| {
         let (workspace, cx) = launch_on_sqlite_holding(cx, DIAGRAM_SCHEMA);
@@ -26283,6 +26324,118 @@ fn proxy_form_reopens_with_the_same_route(cx: &mut TestAppContext) {
                     ..proxy.clone()
                 })
             );
+        });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cloud_sql_form_keeps_encryption_and_a_picked_instance_sets_its_ip(cx: &mut TestAppContext) {
+    use crate::connection_form::{K8sCache, K8sDiscovery};
+    use crate::db::{CloudSqlIp, SslMode, cloudsql::SqlInstance};
+
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx)
+            })
+        });
+        settle(cx);
+
+        let select = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).expect("option drawn");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            settle(cx);
+        };
+        let scroll = |cx: &mut VisualTestContext, anchor: &'static str, dy: f32| {
+            let bounds = cx.debug_bounds(anchor).expect("anchor drawn");
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: bounds.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(dy))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+            });
+            settle(cx);
+        };
+
+        select(cx, "tunnel-kind-5");
+        let sslmode = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, _| workspace.form.as_ref().unwrap().sslmode)
+        };
+        assert_eq!(sslmode(cx), SslMode::Prefer);
+        assert!(cx.debug_bounds("cloud-sql-explore").is_some());
+        assert!(cx.debug_bounds("host").is_some());
+        let instance = workspace.update(cx, |workspace, _| {
+            workspace.form.as_ref().unwrap().cloud_sql_instance.clone()
+        });
+        assert!(cx.update(|window, cx| instance.focus_handle(cx).is_focused(window)));
+
+        let listed = |name: &str, version: &str, ips: Vec<CloudSqlIp>| SqlInstance {
+            connection_name: name.into(),
+            version: version.into(),
+            region: "europe-west6".into(),
+            state: "RUNNABLE".into(),
+            ips,
+        };
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_mut().unwrap();
+            let key = form.cloud_sql_list_key(cx);
+            form.cloud_sql_instances = Some(K8sCache {
+                pending: None,
+                key,
+                state: K8sDiscovery::Loaded(vec![
+                    listed("p:europe-west6:my", "MYSQL_8_0", vec![CloudSqlIp::Public]),
+                    listed(
+                        "p:europe-west6:pg",
+                        "POSTGRES_16",
+                        vec![CloudSqlIp::Private],
+                    ),
+                ]),
+            });
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-0").is_some());
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-1").is_some());
+
+        // A list fetched for another project is not shown for this one.
+        let project = workspace.update(cx, |workspace, _| {
+            workspace.form.as_ref().unwrap().cloud_sql_project.clone()
+        });
+        cx.update(|window, cx| project.update(cx, |i, cx| i.set_value("other", window, cx)));
+        settle(cx);
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-0").is_none());
+        cx.update(|window, cx| project.update(cx, |i, cx| i.set_value("", window, cx)));
+        settle(cx);
+        assert!(cx.debug_bounds("cloud-sql-instance-chip-0").is_some());
+
+        scroll(cx, "tunnel-kind-5", -320.0);
+        // The tile's engine sorts first: chip 0 is the Postgres instance.
+        select(cx, "cloud-sql-instance-chip-0");
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_ref().unwrap();
+            assert_eq!(
+                form.cloud_sql_instance.read(cx).value().as_ref(),
+                "p:europe-west6:pg"
+            );
+            assert_eq!(form.cloud_sql_ip, CloudSqlIp::Private);
+        });
+        assert!(cx.update(|window, cx| instance.focus_handle(cx).is_focused(window)));
+
+        // An IP type saved by a newer build survives picking an instance.
+        workspace.update(cx, |workspace, _| {
+            workspace.form.as_mut().unwrap().cloud_sql_unknown_ip = Some("future".into());
+        });
+        select(cx, "cloud-sql-instance-chip-1");
+        workspace.update(cx, |workspace, cx| {
+            let form = workspace.form.as_ref().unwrap();
+            assert_eq!(
+                form.cloud_sql_instance.read(cx).value().as_ref(),
+                "p:europe-west6:my"
+            );
+            assert_eq!(form.cloud_sql_unknown_ip.as_deref(), Some("future"));
+            assert_eq!(form.cloud_sql_ip, CloudSqlIp::Private);
         });
         quit(workspace, cx);
     });
@@ -26948,6 +27101,50 @@ fn ssm_setup_long_paths_keep_one_line_at_larger_ui_fonts(cx: &mut TestAppContext
                 cx,
             );
         });
+        quit(workspace, cx);
+    });
+}
+
+#[gpui::test]
+fn cloud_sql_advanced_collapse_restores_focus_and_keeps_paths(cx: &mut TestAppContext) {
+    store::tests::with_home(|| {
+        let (workspace, cx) = launch(cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1800.)));
+        let (input, instance) = cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.new_connection_in(None, window, cx);
+                let form = workspace.form.as_mut().unwrap();
+                form.transport = Transport::CloudSql;
+                form.cloud_sql_advanced = true;
+                form.cloud_sql_proxy.update(cx, |input, cx| {
+                    input.set_value("keep-this-path", window, cx)
+                });
+                (
+                    form.cloud_sql_proxy.clone(),
+                    form.cloud_sql_instance.clone(),
+                )
+            })
+        });
+        settle(cx);
+        cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
+        let bounds = cx
+            .debug_bounds("cloud-sql-advanced")
+            .expect("Advanced drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+        assert!(cx.update(|window, cx| instance.focus_handle(cx).is_focused(window)));
+        assert_eq!(
+            cx.update(|_, cx| input.read(cx).value().to_string()),
+            "keep-this-path"
+        );
+
+        let bounds = cx.debug_bounds("tunnel-kind-0").expect("Direct drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        settle(cx);
+        let host = workspace.read_with(cx, |workspace, _| {
+            workspace.form.as_ref().unwrap().host.clone()
+        });
+        assert!(cx.update(|window, cx| host.focus_handle(cx).is_focused(window)));
         quit(workspace, cx);
     });
 }
